@@ -1,85 +1,77 @@
-# Negency AI Visibility Standard v2 — Reference Implementation
+# AI Visibility Standard — measure what AI engines actually say about your brand
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Zero dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](#quick-start)
+[![Tests](https://img.shields.io/badge/tests-offline%20unittest-lightgrey.svg)](#quick-start)
 
-The **reference implementation** of the standard defined in the *Negency AI Visibility Whitepaper*: methodology public, formulas public, code public — anyone can audit, reproduce, or refute it.
+**Most "GEO tools" check whether your website is *ready* for AI. This standard measures the *result*: how often ChatGPT, Gemini, Perplexity and friends actually mention, cite and recommend your brand — with confidence intervals, per engine, per language.**
 
-> Whitepaper v1.1 published 2026-11-25: full Chinese text in [whitepaper/whitepaper-zh.md](whitepaper/whitepaper-zh.md), English executive summary in [whitepaper/whitepaper-en.md](whitepaper/whitepaper-en.md); online version and PDF at https://www.negency.com/zh/reports/ai-visibility-whitepaper/. The full standard is in [STANDARD.md](STANDARD.md) (Chinese).
+Open methodology, open formulas, open code. Anyone can audit, reproduce, or refute it.
 
-## The standard at a glance
+> 中文版：[README.zh.md](README.zh.md) · Whitepaper: [whitepaper/](whitepaper/) · Live free check: https://www.negency.com/en/audit/
 
-v2 moves AI-visibility measurement from "website readiness checks" to "outcome measurement inside AI answers". There is no blended total score — only a profile with confidence intervals.
+## Why this exists
 
-**Five design principles**: measure outcomes, not artifacts; every number carries uncertainty; per engine, per language, per surface — never blended; every gap maps to a remediation action; guarantee the method, not the result.
-
-| Layer | Contents | Scoring |
+| | Typical readiness checker | This standard (v2) |
 |---|---|---|
-| A | Binary gates: crawler access, server-side rendering, basic reachability, consistent entity identity, contact & trust, answerable content | Pass / fail, no score |
-| B | Eight outcome dimensions: mention rate & share of voice, citation share & quality, citation influence, position & recommendation, factual accuracy, sentiment & narrative, retrieval eligibility & evidence density, third-party mention footprint | Each with bootstrap 95% CI |
-| C | Conditional dimensions: conversion & traffic, agentic-commerce readiness, freshness & latency | Applicability first; not-applicable is labelled, never scored 0 |
+| What it measures | Your website's artifacts (robots.txt, schema, llms.txt) | AI answers themselves: mentions, citations, rank, accuracy |
+| Score | One blended 0–100 number, weights hidden | No blended score — an 8-dimension profile, each with bootstrap 95% CI |
+| Engines | Mixed together | Reported per engine / model / language / surface (cross-engine domain overlap is only Jaccard ≈ 0.10–0.25) |
+| Uncertainty | None | Every ratio ships with `n` and a 95% CI; changes inside the noise floor are not reported as movement |
+| Sampling | One-off snapshot | Frozen, versioned prompt sets; ≥7 samples per prompt per day; full disclosure block in every report |
 
-**Sampling discipline** (violating it invalidates the report): frozen, versioned question panels; ≥7 samples per question per day; bootstrap 95% CI on every ratio; reporting per engine, model version, language, and surface; every report ships a full disclosure block (panel hash, engine & model versions, collection surface, sample count, dates, denominator definitions).
+## The three layers
+
+- **Layer A — binary gates** (pass/fail, no score): AI crawler access, server-side rendering, reachability, entity consistency, contact & trust, answerable content.
+- **Layer B — outcome profile** (8 dimensions, each with CI): mention rate & share of voice, citation share & quality, citation influence, position & recommendation, factual accuracy, sentiment & narrative, retrieval eligibility & evidence density, third-party mention footprint.
+- **Layer C — conditional dimensions**: conversion & traffic, agentic-commerce readiness, freshness & latency. Measured only when applicable — marked N/A, never scored 0.
+
+Full specification: [STANDARD.md](STANDARD.md).
+
+## Quick start
+
+Zero dependencies. Python 3.10+.
+
+```bash
+git clone https://github.com/ieyer/ai-visibility-standard
+cd ai-visibility-standard
+
+# 1) Audit a website against the Layer A gates
+python -m audit_engine example.com
+
+# 2) Compute Layer B outcome metrics from sampled AI answers (CSV)
+python -m metrics examples/synthetic_runs.csv --by-engine
+
+# 3) Run the offline test suite
+python -m unittest discover -s tests -v
+```
+
+Output is JSON. Every metric carries `value`, `n` (denominator) and `ci95`. Empty samples return `null` — this code never invents a number.
 
 ## Repository layout
 
 ```
-├── STANDARD.md            Full standard (A/B/C layers, sampling discipline, gap→fix mapping)
-├── whitepaper/            Whitepaper v1.1 (Chinese full text + English executive summary)
-├── audit_engine/          v1 audit engine (standalone, pure stdlib)
-│   └── audit.py           run_audit(domain): ~30 signals, five weighted categories
-├── metrics/               v2 Layer-B outcome metrics (pure stdlib)
-│   └── metrics.py         Mention rate, SoV, citation share, ghost-citation rate, PAWC + bootstrap CI
-├── examples/
-│   ├── synthetic_runs.csv Synthetic sample data (60 rows, entirely fictional)
-│   └── generate_synthetic.py  Fixed-seed generator, reproducible
-└── tests/                 Offline tests (7 audit-engine + 13 metrics)
+├── STANDARD.md      The standard: layers A/B/C, sampling discipline, gap→fix mapping
+├── whitepaper/      Whitepaper v1.1 (Chinese full text, English executive summary)
+├── audit_engine/    Layer A gate checker (pure standard library)
+├── metrics/         Layer B outcome metrics + bootstrap CI (pure standard library)
+├── examples/        Synthetic sample data (60 rows, fully fictional, fixed seed)
+└── tests/           Offline tests (audit engine + metrics)
 ```
 
-## Quick start
+## Honest limits
 
-Zero dependencies; Python 3.10+ is enough.
+- Example data is synthetic — this repo contains no real panel measurements.
+- `audit_engine` is a readiness hygiene check (Layer A). It is **not** a proxy for visibility; that is exactly the confusion v2 was written to end.
+- The standard guarantees method, not rankings. Anyone promising you a guaranteed AI ranking is selling something else.
 
-**Audit a website** (v1 engine, automated Layer-A gate checks):
+## Contributing
 
-```bash
-python -m audit_engine example.com
-```
+Issues and PRs welcome — especially: new engine samplers, translations of the standard, and reproductions that *disagree* with our numbers. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-JSON output: `total_score` (0–100), five category scores, `top_issues` (the 5 most severe), `fetched_at`. Unreachable sites return `total_score: null` with an error note instead of raising.
-
-**Compute Layer-B metrics** (v2; input is a sampling-runs CSV, format documented at the top of `metrics/metrics.py`):
-
-```bash
-python -m metrics examples/synthetic_runs.csv            # all engines pooled
-python -m metrics examples/synthetic_runs.csv --by-engine  # per-engine reports
-python -m metrics examples/synthetic_runs.csv --engine chatgpt
-```
-
-JSON output: every metric carries `value`, `n` (denominator), and `ci95` (bootstrap 95% CI). Empty samples yield `null` — numbers are never fabricated.
-
-**Run the tests** (fully offline):
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-## Methodology notes
-
-- **No blended total score.** Layer-B dimensions are reported separately; a total with undisclosed weights hides *where* you are weak.
-- **No ratio without uncertainty.** Every ratio carries a bootstrap 95% CI; changes inside the noise floor are not reported as "up" or "down".
-- **Per-engine reporting.** Cross-engine domain overlap is very low (Jaccard ≈ 0.10–0.25); blended numbers have no measurement meaning.
-- **Example data is synthetic.** `examples/synthetic_runs.csv` is fixed-seed generated for demonstration only; this repo contains no real panel measurement data.
-- **Role of the v1 engine.** `audit_engine` implements the v1 "readiness hygiene" check; in v2 it is demoted to a Layer-A gate check, no longer a proxy for visibility.
-
-## Related
-
-- Free AI-visibility check (web): https://www.negency.com/en/audit/
-- MCP server docs: https://github.com/ieyer/negeny-ai-visibility — run the free check from inside Muse
-- Negency: https://www.negency.com
+If this methodology is useful to you, a ⭐ star helps other GEO practitioners find it.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
-
-Negency (Shanghai Entropy Information Technology Co., Ltd.) · https://www.negency.com
+MIT. Built by [Negency](https://www.negency.com) — AI visibility measurement for brands going global.

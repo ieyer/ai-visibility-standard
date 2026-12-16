@@ -50,7 +50,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import random
 import sys
 
@@ -277,6 +276,8 @@ def summarize_by_engine(
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .export import render_metrics
+
     parser = argparse.ArgumentParser(
         description="计算 Negency AI 可见性标准 v2 的 B 层结果指标（带 bootstrap 95% CI）。"
     )
@@ -285,17 +286,59 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--by-engine", action="store_true", help="逐引擎分别输出")
     parser.add_argument("--boot", type=int, default=DEFAULT_BOOT, help="bootstrap 重采样次数")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="随机种子（固定种子可复现）")
+    parser.add_argument("--format", default="json",
+                        choices=("json", "csv", "md", "markdown"),
+                        help="Output format (default: json)")
+    parser.add_argument("--lang", default="zh", choices=("zh", "en"),
+                        help="Markdown language (default: zh)")
+    parser.add_argument("--output", default=None,
+                        help="Write to this file instead of stdout")
+    parser.add_argument("--explain", action="store_true",
+                        help="附加 explain-v1 解释层（分子/分母/状态/解读）")
+    parser.add_argument("--explain-md", action="store_true",
+                        help="以 Markdown 输出解释层（隐含 --explain，优先于 --format；--by-engine 时逐引擎）")
     args = parser.parse_args(argv)
     try:
         rows = load_runs(args.csv)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.by_engine:
-        report = summarize_by_engine(rows, n_boot=args.boot, seed=args.seed)
+    if args.explain or args.explain_md:
+        from .explain import explain_by_engine, explain_summary, render_markdown
+
+        if args.by_engine:
+            report = explain_by_engine(rows, n_boot=args.boot, seed=args.seed)
+            if args.explain_md:
+                rendered = "\n\n".join(
+                    render_markdown(r["explanation"]) for r in report.values()
+                )
+            else:
+                rendered = render_metrics(report, format=args.format, lang=args.lang)
+        else:
+            report = explain_summary(
+                rows, engine=args.engine, n_boot=args.boot, seed=args.seed
+            )
+            if args.explain_md:
+                rendered = render_markdown(report["explanation"])
+            else:
+                rendered = render_metrics(report, format=args.format, lang=args.lang)
     else:
-        report = summarize(rows, engine=args.engine, n_boot=args.boot, seed=args.seed)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+        if args.by_engine:
+            report = summarize_by_engine(rows, n_boot=args.boot, seed=args.seed)
+        else:
+            report = summarize(rows, engine=args.engine, n_boot=args.boot, seed=args.seed)
+        rendered = render_metrics(report, format=args.format, lang=args.lang)
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    if args.output:
+        try:
+            with open(args.output, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(rendered)
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        sys.stdout.write(rendered)
     return 0
 
 

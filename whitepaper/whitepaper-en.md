@@ -71,3 +71,27 @@ The whitepaper is also self-criticism: the v1 audit is exactly the kind of stand
 Negency. *AI Visibility Whitepaper v1.1: From Readiness Hygiene to Outcome Measurement — An Auditable Standard for AI Visibility.* 25 November 2026. Full text (Chinese): [https://www.negency.com/zh/reports/ai-visibility-whitepaper/](https://www.negency.com/zh/reports/ai-visibility-whitepaper/)
 
 Version 1.1, 25 November 2026. Published by Negency (Shanghai Negency Information Technology Co., Ltd.). The whitepaper is a living document: the standard is frozen at publication date, and revisions with a changelog follow when the evidence updates.
+
+Cite figures together with their evidence grade and denominator; cite the
+standard as "Standard v2" and this document as "Whitepaper v1.1" — do not
+conflate the two. Machine-readable citation metadata: `CITATION.cff` in the
+reference-implementation repository.
+
+```bibtex
+@techreport{negency2026aivisibility,
+  author      = {{Negency}},
+  title       = {AI Visibility Whitepaper v1.1: From Readiness Hygiene
+                 to Outcome Measurement --- An Auditable Standard
+                 for AI Visibility},
+  institution = {Shanghai Negency Information Technology Co., Ltd.},
+  year        = {2026},
+  month       = {11},
+  day         = {25},
+  version     = {1.1},
+  url         = {https://www.negency.com/zh/reports/ai-visibility-whitepaper/},
+  note        = {Full text in Chinese; English executive summary.
+                 Defines Negency AI Visibility Standard v2.
+                 Reference implementation:
+                 https://github.com/ieyer/ai-visibility-standard}
+}
+```

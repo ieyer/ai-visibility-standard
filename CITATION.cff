@@ -1,0 +1,82 @@
+cff-version: 1.2.0
+message: "If you use this standard or its reference implementation, please cite the whitepaper below."
+title: "Negency AI Visibility Standard v2 — reference implementation"
+abstract: >-
+  Reference implementation and methodology for the Negency AI Visibility
+  Standard v2: no blended total score; Layer A binary gates, Layer B eight
+  outcome dimensions each reported with a confidence interval, Layer C
+  conditional dimensions, plus sampling discipline (frozen prompt set,
+  at least 7 runs per prompt per day, bootstrap confidence intervals,
+  per-engine reporting, full disclosure). Defined in the Negency AI
+  Visibility Whitepaper v1.1 (full text in Chinese, English executive
+  summary).
+type: software
+authors:
+  - name: "Negency"
+    affiliation: "Shanghai Negency Information Technology Co., Ltd."
+    website: "https://www.negency.com"
+    # TODO(William): add named authors with ORCID if desired, e.g.
+    # - family-names: "Huang"
+    #   given-names: "Wei"
+    #   orcid: "https://orcid.org/0000-0000-0000-0000"
+repository-code: "https://github.com/ieyer/ai-visibility-standard"
+url: "https://www.negency.com/zh/reports/ai-visibility-whitepaper/"
+version: "1.1"
+date-released: "2026-11-25"
+license: MIT
+keywords:
+  - generative engine optimization
+  - GEO
+  - AI visibility
+  - AI search
+  - citation measurement
+  - brand mention rate
+  - confidence interval
+  - measurement standard
+# identifiers:
+#   - type: doi
+#     value: "10.5281/zenodo.XXXXXXX"
+#     description: "Archived release (Zenodo)"
+preferred-citation:
+  type: report
+  authors:
+    - name: "Negency"
+      affiliation: "Shanghai Negency Information Technology Co., Ltd."
+  title: "AI Visibility Whitepaper v1.1: From Readiness Hygiene to Outcome Measurement — An Auditable Standard for AI Visibility"
+  abstract: >-
+    A perfect readiness-audit score (100/100) coexisted with a 21.9% brand
+    mention rate in AI answers. Reviewing 54 graded sources, this whitepaper
+    argues that content-audit scores barely predict citations (Spearman
+    rho approx. 0.11), that only 2.9% of citations point to a brand's own
+    domain, and that visibility measurement must carry uncertainty,
+    denominators and time. It proposes the Negency AI Visibility Standard
+    v2 and states falsification conditions for its own claims.
+  publisher:
+    name: "Shanghai Negency Information Technology Co., Ltd."
+  year: 2026
+  month: 11
+  day: 25
+  version: "1.1"
+  url: "https://www.negency.com/zh/reports/ai-visibility-whitepaper/"
+  repository-code: "https://github.com/ieyer/ai-visibility-standard"
+  languages:
+    - zh
+    - en
+  keywords:
+    - generative engine optimization
+    - AI visibility
+    - citation measurement
+    - measurement standard
+  # license: CC-BY-4.0   # TODO(William): confirm whitepaper licence
+  # doi: "10.5281/zenodo.XXXXXXX"
+references:
+  - type: conference-paper
+    authors:
+      - family-names: "Aggarwal"
+        given-names: "Pranjal"
+      - name: "et al."
+    title: "GEO: Generative Engine Optimization"
+    conference:
+      name: "KDD 2024"
+    year: 2024
+    doi: "10.1145/3637528.3671900"

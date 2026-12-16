@@ -629,3 +629,28 @@ Negency 的保证只关于方法，不关于结果。保证的内容是：题集
 ---
 
 *Negency AI 可见性白皮书 v1.1。2026 年 11 月 25 日。核验：2026-11-24 · 关键数字逐项核对来源 · 方法见附录 A。*
+
+## 如何引用
+
+引用数字须连带证据等级与分母；引标准写「标准 v2」，引文档写「白皮书 v1.1」，不得混写。
+
+> Negency. (2026). *AI 可见性白皮书 v1.1：从"准备度卫生"到结果测量——一个可审计的 AI 可见性标准*（Negency AI 可见性标准 v2）. 上海熵宜信息技术有限公司，2026-11-25. https://www.negency.com/zh/reports/ai-visibility-whitepaper/ ；参考实现：https://github.com/ieyer/ai-visibility-standard
+
+```bibtex
+@techreport{negency2026aivisibility,
+  author      = {{Negency}},
+  title       = {AI Visibility Whitepaper v1.1: From Readiness Hygiene
+                 to Outcome Measurement --- An Auditable Standard
+                 for AI Visibility},
+  institution = {Shanghai Negency Information Technology Co., Ltd.},
+  year        = {2026},
+  month       = {11},
+  day         = {25},
+  version     = {1.1},
+  url         = {https://www.negency.com/zh/reports/ai-visibility-whitepaper/},
+  note        = {Full text in Chinese; English executive summary.
+                 Defines Negency AI Visibility Standard v2.
+                 Reference implementation:
+                 https://github.com/ieyer/ai-visibility-standard}
+}
+```

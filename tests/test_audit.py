@@ -8,8 +8,12 @@ from __future__ import annotations
 
 import gzip
 import http.client
+import socket
+import threading
+import time
 import unittest
 import urllib.error
+import urllib.request
 from unittest import mock
 from urllib.parse import urlparse
 
@@ -66,6 +70,7 @@ def _resp(url, status=200, body=b"", headers=None, elapsed=0.2, error=None):
         "headers": {key.lower(): value for key, value in (headers or {}).items()},
         "body": body,
         "elapsed": elapsed,
+        "attempt_elapsed": elapsed,
         "error": error,
     }
 
@@ -207,11 +212,12 @@ class RunAuditTests(unittest.TestCase):
 
 
 class _FakeHTTPResponse:
-    """Minimal stand-in for the object urllib.request.urlopen returns."""
+    """Minimal stand-in for the object the opener's open() returns."""
 
     def __init__(self, status=200, body=b"", headers=None, read_exc=None):
         self.status = status
         self._body = body
+        self._pos = 0
         self._headers = headers or {}
         self._read_exc = read_exc
 
@@ -231,7 +237,119 @@ class _FakeHTTPResponse:
     def read(self, n=-1):
         if self._read_exc is not None:
             raise self._read_exc
-        return self._body
+        # Respect n and EOF like a real HTTPResponse: _read_limited
+        # now reads in chunks until b"".
+        if n is None or n < 0:
+            chunk = self._body[self._pos :]
+            self._pos = len(self._body)
+            return chunk
+        chunk = self._body[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+
+class DeadlineConcurrencyTests(unittest.TestCase):
+    """Global budget, phase concurrency, and the fetch-slot bound.
+
+    Fakes keep the old ``fetch(url, ua, timeout=6)`` signature on
+    purpose: the patch must not break the patchable-_fetch contract.
+    """
+
+    def test_homepage_and_text_jobs_run_concurrently(self):
+        barrier = threading.Barrier(2)
+        site = FakeSite()
+
+        def fetch(url, ua, timeout=6):
+            path = urlparse(url).path or "/"
+            is_bot = any(
+                token in ua
+                for token in ("GPTBot", "ClaudeBot", "OAI-SearchBot")
+            )
+            if path in ("/", "/robots.txt") and not is_bot:
+                # Raises BrokenBarrierError if these run serially.
+                barrier.wait(timeout=5)
+            return site.fetch(url, ua, timeout)
+
+        with mock.patch("audit_engine.audit._fetch", fetch):
+            result = audit.run_audit("example.com")
+        self.assertIsNotNone(result["total_score"])
+
+    def test_slow_job_degrades_at_deadline_instead_of_blocking(self):
+        release = threading.Event()
+        site = FakeSite()
+
+        def fetch(url, ua, timeout=6):
+            if urlparse(url).path == "/robots.txt":
+                release.wait(5)  # ignores its timeout budget
+            return site.fetch(url, ua, timeout)
+
+        started = time.monotonic()
+        try:
+            with mock.patch("audit_engine.audit._fetch", fetch):
+                result = audit.run_audit("example.com", budget=0.6)
+        finally:
+            release.set()
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIsNotNone(result["total_score"])
+
+    def test_bot_fetches_wait_for_homepage(self):
+        events = []
+        site = FakeSite()
+
+        def fetch(url, ua, timeout=6):
+            is_bot = any(
+                token in ua
+                for token in ("GPTBot", "ClaudeBot", "OAI-SearchBot")
+            )
+            if is_bot:
+                events.append(("bot", time.monotonic()))
+            resp = site.fetch(url, ua, timeout)
+            if (urlparse(url).path or "/") == "/" and not is_bot:
+                time.sleep(0.2)
+                events.append(("home_done", time.monotonic()))
+            return resp
+
+        with mock.patch("audit_engine.audit._fetch", fetch):
+            result = audit.run_audit("example.com")
+        self.assertIsNotNone(result["total_score"])
+        home_done = next(t for kind, t in events if kind == "home_done")
+        bot_starts = [t for kind, t in events if kind == "bot"]
+        self.assertEqual(len(bot_starts), 3)
+        self.assertTrue(all(t >= home_done for t in bot_starts))
+
+    def test_fetch_timeout_is_total_budget_including_retries(self):
+        calls = []
+
+        def slow_timeout(request, timeout=6):
+            calls.append(timeout)
+            time.sleep(0.15)
+            raise TimeoutError("timed out")
+
+        with mock.patch.object(audit, "_assert_public_host", return_value=None), \
+                mock.patch.object(audit._OPENER, "open", side_effect=slow_timeout):
+            result = audit._fetch(
+                "https://example.com/", audit.BROWSER_UA, timeout=0.2
+            )
+        self.assertIsNone(result["status"])
+        # One attempt eats the budget; no retry is started after it.
+        self.assertEqual(len(calls), 1)
+        self.assertLessEqual(calls[0], 0.2)
+
+    def test_fetch_slot_exhaustion_degrades_within_budget(self):
+        slots = threading.BoundedSemaphore(1)
+        slots.acquire()
+        try:
+            with mock.patch.object(audit, "_assert_public_host", return_value=None), \
+                    mock.patch.object(audit, "_FETCH_SLOTS", slots), \
+                    mock.patch.object(audit._OPENER, "open") as opener_open:
+                result = audit._fetch(
+                    "https://example.com/", audit.BROWSER_UA, timeout=0.2
+                )
+        finally:
+            slots.release()
+        self.assertIsNone(result["status"])
+        self.assertIn("slot", result["error"])
+        opener_open.assert_not_called()
 
 
 class FetchRobustnessTests(unittest.TestCase):
@@ -243,6 +361,14 @@ class FetchRobustnessTests(unittest.TestCase):
     an uncaught EOFError out of run_audit, and IncompleteRead.partial
     was discarded.
     """
+
+    def setUp(self):
+        # _fetch now SSRF-validates via DNS before opening; stub that out
+        # so these tests stay offline (guard behaviour is tested below).
+        patcher = mock.patch.object(
+            audit, "_assert_public_host", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _gzip_home(self):
         return gzip.compress(GOOD_HOME_HTML.encode("utf-8"))
@@ -267,6 +393,11 @@ class FetchRobustnessTests(unittest.TestCase):
         decoded = audit._decode_body(raw[:10], "gzip")
         self.assertEqual(decoded, b"")
 
+    def test_decode_body_caps_expansion(self):
+        raw = gzip.compress(b"a" * 3_000_000)
+        decoded = audit._decode_body(raw, "gzip")
+        self.assertEqual(len(decoded), audit._MAX_DECODED_BYTES)
+
     def test_fetch_retries_remote_disconnect_then_succeeds(self):
         ok = _FakeHTTPResponse(
             status=200, body=b"hello", headers={"Content-Type": "text/plain"})
@@ -279,11 +410,12 @@ class FetchRobustnessTests(unittest.TestCase):
                     "Remote end closed connection without response")
             return ok
 
-        with mock.patch("urllib.request.urlopen", side_effect=flaky):
+        with mock.patch.object(audit._OPENER, "open", side_effect=flaky):
             result = audit._fetch("https://example.com/", audit.BROWSER_UA)
         self.assertEqual(result["status"], 200)
         self.assertEqual(result["body"], b"hello")
         self.assertIsNone(result["error"])
+        self.assertGreaterEqual(result["attempt_elapsed"], 0)
         self.assertEqual(calls["n"], 3)
 
     def test_fetch_salvages_partial_after_repeated_truncation(self):
@@ -292,7 +424,7 @@ class FetchRobustnessTests(unittest.TestCase):
         exc = http.client.IncompleteRead(partial=cut, expected=len(gz))
         resp = _FakeHTTPResponse(
             status=200, headers=self._gzip_headers(), read_exc=exc)
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch.object(audit._OPENER, "open", return_value=resp):
             result = audit._fetch("https://example.com/", audit.BROWSER_UA)
         self.assertEqual(result["status"], 200)
         self.assertIsNone(result["error"])
@@ -309,7 +441,7 @@ class FetchRobustnessTests(unittest.TestCase):
             calls["n"] += 1
             return resp
 
-        with mock.patch("urllib.request.urlopen", side_effect=counting):
+        with mock.patch.object(audit._OPENER, "open", side_effect=counting):
             result = audit._fetch("https://example.com/", audit.BROWSER_UA)
         self.assertIsNone(result["status"])
         self.assertEqual(result["body"], b"")
@@ -324,7 +456,7 @@ class FetchRobustnessTests(unittest.TestCase):
             raise urllib.error.HTTPError(
                 request.full_url, 404, "Not Found", {}, None)
 
-        with mock.patch("urllib.request.urlopen", side_effect=erroring):
+        with mock.patch.object(audit._OPENER, "open", side_effect=erroring):
             result = audit._fetch("https://example.com/", audit.BROWSER_UA)
         self.assertEqual(result["status"], 404)
         self.assertEqual(calls["n"], 1)
@@ -342,8 +474,301 @@ class FetchRobustnessTests(unittest.TestCase):
                     read_exc=partial_exc)
             return _FakeHTTPResponse(status=200, body=b"", headers={})
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch.object(audit._OPENER, "open", side_effect=fake_urlopen):
             result = audit.run_audit("example.com")
         self.assertIsNotNone(result["total_score"])
         checks = _checks_by_id(result, "entity_structure")
         self.assertEqual(checks["title_tag"]["status"], "pass")
+
+
+def _addrinfo(*ips):
+    infos = []
+    for ip in ips:
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        sockaddr = (ip, 443, 0, 0) if family == socket.AF_INET6 else (ip, 443)
+        infos.append((family, socket.SOCK_STREAM, 6, "", sockaddr))
+    return infos
+
+
+class SsrfGuardTests(unittest.TestCase):
+    """DNS-to-private-address fetches are refused before any connection."""
+
+    def _fetch_with_dns(self, ips):
+        opener = mock.Mock(side_effect=AssertionError("must not connect"))
+        with mock.patch("socket.getaddrinfo", return_value=_addrinfo(*ips)), \
+                mock.patch.object(audit._OPENER, "open", opener):
+            return audit._fetch("https://example.com/", audit.BROWSER_UA)
+
+    def test_private_and_metadata_addresses_blocked(self):
+        for ip in ("127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1",
+                   "169.254.169.254", "100.64.0.1", "0.0.0.0",
+                   "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1"):
+            with self.subTest(ip=ip):
+                result = self._fetch_with_dns([ip])
+                self.assertIsNone(result["status"])
+                self.assertIn("非公网", result["error"])
+
+    def test_mixed_public_and_private_records_blocked(self):
+        result = self._fetch_with_dns(["93.184.216.34", "127.0.0.1"])
+        self.assertIsNone(result["status"])
+        self.assertIn("非公网", result["error"])
+
+    def test_public_address_passes_guard(self):
+        with mock.patch("socket.getaddrinfo",
+                        return_value=_addrinfo("93.184.216.34")):
+            audit._assert_public_host("example.com", 443)  # no raise
+
+    def test_redirect_to_private_host_blocked(self):
+        handler = audit._SafeRedirectHandler()
+        with mock.patch("socket.getaddrinfo",
+                        return_value=_addrinfo("169.254.169.254")):
+            with self.assertRaises(audit._BlockedHostError):
+                handler.redirect_request(
+                    None, None, 302, "Found", {},
+                    "http://metadata.example/latest/meta-data/")
+
+    def test_redirect_to_ip_literal_and_odd_port_blocked(self):
+        handler = audit._SafeRedirectHandler()
+        for url in ("http://169.254.169.254/", "https://example.com:8443/",
+                    "ftp://example.com/", "https://user@example.com/"):
+            with self.subTest(url=url):
+                with self.assertRaises(audit._BlockedHostError):
+                    handler.redirect_request(None, None, 302, "Found", {}, url)
+
+
+class SafeRedirectTests(unittest.TestCase):
+    """S2: every redirect hop is re-validated before it is followed."""
+
+    def _redirect(self, from_url, to_url, dns):
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            return [(2, 1, 6, "", (ip, port)) for ip in dns[host]]
+
+        handler = audit._SafeRedirectHandler()
+        req = urllib.request.Request(from_url)
+        with mock.patch(
+            "audit_engine.audit.socket.getaddrinfo", side_effect=fake_getaddrinfo
+        ):
+            return handler.redirect_request(req, None, 302, "Found", {}, to_url)
+
+    def test_public_cross_host_redirect_allowed(self):
+        new = self._redirect(
+            "https://example.com/",
+            "https://www.example.com/",
+            {"www.example.com": ["93.184.216.34"]},
+        )
+        self.assertEqual(new.full_url, "https://www.example.com/")
+
+    def test_redirect_to_metadata_and_private_blocked(self):
+        for target, dns in (
+            ("http://169.254.169.254/latest/meta-data/",
+             {"169.254.169.254": ["169.254.169.254"]}),
+            ("https://evil.example/", {"evil.example": ["127.0.0.1"]}),
+            # one private address among public ones still rejects
+            ("https://evil.example/",
+             {"evil.example": ["93.184.216.34", "10.0.0.5"]}),
+            # IPv4-mapped IPv6 must not smuggle a loopback past the check
+            ("https://evil.example/", {"evil.example": ["::ffff:127.0.0.1"]}),
+        ):
+            with self.subTest(target=target, dns=dns):
+                with self.assertRaises(
+                    (urllib.error.URLError, audit._BlockedHostError)
+                ):
+                    self._redirect("https://example.com/", target, dns)
+
+    def test_downgrade_scheme_port_userinfo_blocked(self):
+        for target in (
+            "http://example.com/",                    # https -> http downgrade
+            "ftp://example.com/",                     # stdlib allows ftp; we do not
+            "https://example.com:8443/",              # non-standard port
+            "https://example.com:99999/",             # malformed port
+            "https://trusted.example@evil.example/",  # userinfo
+        ):
+            with self.subTest(target=target):
+                with self.assertRaises(
+                    (urllib.error.URLError, audit._BlockedHostError)
+                ):
+                    self._redirect(
+                        "https://example.com/", target,
+                        {"example.com": ["93.184.216.34"]},
+                    )
+
+    def test_blocked_redirect_is_not_retried_by_fetch(self):
+        blocked = urllib.error.URLError("redirect blocked (test)")
+        with mock.patch.object(audit, "_assert_public_host", return_value=None), \
+                mock.patch.object(
+                    audit._OPENER, "open", side_effect=blocked
+                ) as opener_open:
+            result = audit._fetch("https://example.com/", audit.BROWSER_UA)
+        self.assertIsNone(result["status"])
+        self.assertIn("redirect blocked", result["error"])
+        self.assertEqual(opener_open.call_count, 1)
+
+    def test_opener_ignores_environment_proxy(self):
+        proxies = [
+            h.proxies
+            for h in audit._OPENER.handlers
+            if isinstance(h, urllib.request.ProxyHandler)
+        ]
+        # build_opener may drop an empty ProxyHandler entirely; either
+        # way no handler may carry a proxy from the environment.
+        self.assertTrue(all(not proxy for proxy in proxies))
+
+
+class BoundaryAndExceptionTests(unittest.TestCase):
+    """Boundary/exception paths not covered by RunAuditTests/FetchRobustnessTests."""
+
+    def test_normalize_domain_userinfo_port_trailing_dot_and_rejections(self):
+        # Accepted: scheme + userinfo + upper-case host + trailing dot
+        # + numeric port + path/query/fragment all reduce to the bare host.
+        self.assertEqual(
+            audit._normalize_domain(
+                "  HTTPS://User:Pass@EXAMPLE.com.:8443/path?q=1#frag  "
+            ),
+            "example.com",
+        )
+        self.assertEqual(audit._normalize_domain("example.com:443"), "example.com")
+        for bad in (
+            None,                          # non-string input
+            123,                           # non-string input
+            b"example.com",                # bytes are not str
+            "example.com:abc",             # non-numeric port
+            "example.com:",                # empty port
+            "//example.com",               # scheme-relative URL
+            "-example.com",                # label starts with hyphen
+            "example-.com",                # label ends with hyphen
+            "exam_ple.com",                # underscore not allowed
+            "example..com",                # empty label
+            "example.c",                   # TLD shorter than 2 chars
+            "127.0.0.1",                   # IP literal is not a public domain
+            "a" * 64 + ".com",             # label longer than 63 chars
+            "a." * 127 + "com",            # total length 257 > 253 chars
+        ):
+            with self.subTest(domain=bad):
+                with self.assertRaises(ValueError):
+                    audit._normalize_domain(bad)
+
+    def test_robots_longest_match_specific_group_and_tie_break(self):
+        groups = audit._parse_robots(
+            "Disallow: /orphan\n"          # before any User-agent: ignored
+            "User-agent: *\n"
+            "Disallow: /private\n"
+            "Allow: /private/public\n"
+            "Disallow: /tie\n"
+            "Allow: /tie\n"                # equal length: Allow wins
+            "Allow: /tie2\n"
+            "Disallow: /tie2\n"            # ...regardless of rule order
+            "Disallow:\n"                  # empty Disallow disallows nothing
+            "Crawl-delay: 10\n"            # unknown keys are ignored
+            "\n"
+            "User-agent: GPTBot\n"
+            "Allow: /private\n"
+        )
+        # A bot-specific group replaces the "*" group entirely.
+        self.assertTrue(audit._robots_allows(groups, "GPTBot", "/private/secret"))
+        self.assertTrue(audit._robots_allows(groups, "gptbot", "/private/secret"))
+        # Other bots fall back to "*": longest matching rule decides.
+        self.assertFalse(audit._robots_allows(groups, "ClaudeBot", "/private/secret"))
+        self.assertTrue(audit._robots_allows(groups, "ClaudeBot", "/private/public/page"))
+        self.assertTrue(audit._robots_allows(groups, "ClaudeBot", "/tie"))
+        self.assertTrue(audit._robots_allows(groups, "ClaudeBot", "/tie2"))
+        self.assertTrue(audit._robots_allows(groups, "ClaudeBot", "/orphan"))
+        self.assertTrue(audit._robots_allows(groups, "ClaudeBot", "/"))
+
+    def test_decode_body_deflate_variants_and_corrupt_payloads(self):
+        import zlib
+
+        payload = b"<html><body>hello</body></html>" * 20
+        # zlib-wrapped deflate.
+        self.assertEqual(
+            audit._decode_body(zlib.compress(payload), "deflate"), payload
+        )
+        # Raw deflate (no zlib wrapper) via the -MAX_WBITS fallback.
+        compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_deflate = compressor.compress(payload) + compressor.flush()
+        self.assertEqual(audit._decode_body(raw_deflate, "deflate"), payload)
+        # Encoding match is case-insensitive.
+        self.assertEqual(
+            audit._decode_body(gzip.compress(payload), "GZIP"), payload
+        )
+        # Corrupt gzip must not raise: the undecodable bytes come back as-is.
+        corrupt = b"not-a-gzip-stream"
+        self.assertEqual(audit._decode_body(corrupt, "gzip"), corrupt)
+        # Corrupt deflate (reserved block type) likewise returns raw bytes.
+        corrupt_deflate = b"\xff" * 20
+        self.assertEqual(
+            audit._decode_body(corrupt_deflate, "deflate"), corrupt_deflate
+        )
+        # Unknown/absent encoding (e.g. Brotli, which stdlib cannot decode,
+        # or a missing header) passes the body through untouched.
+        self.assertEqual(audit._decode_body(payload, "br"), payload)
+        self.assertEqual(audit._decode_body(payload, ""), payload)
+        self.assertEqual(audit._decode_body(payload, None), payload)
+
+    def test_fetch_non_retryable_vs_retryable_url_errors(self):
+        # DNS-style URLError is final: exactly one attempt, clean failure dict.
+        calls = {"n": 0}
+
+        def dns_failure(request, timeout=6):
+            calls["n"] += 1
+            raise urllib.error.URLError("Name or service not known")
+
+        with mock.patch.object(audit, "_FETCH_RETRY_DELAY", 0), mock.patch.object(
+            audit, "_assert_public_host", return_value=None
+        ), mock.patch.object(audit._OPENER, "open", side_effect=dns_failure):
+            result = audit._fetch("https://example.com/", audit.BROWSER_UA)
+        self.assertEqual(calls["n"], 1)
+        self.assertIsNone(result["status"])
+        self.assertEqual(result["body"], b"")
+        self.assertIn("Name or service not known", result["error"])
+
+        # URLError wrapping a connection reset IS retryable; when every
+        # attempt resets, _fetch gives up after _FETCH_ATTEMPTS tries and
+        # still returns a failure dict instead of raising.
+        calls = {"n": 0}
+
+        def always_reset(request, timeout=6):
+            calls["n"] += 1
+            raise urllib.error.URLError(ConnectionResetError("reset by peer"))
+
+        with mock.patch.object(audit, "_FETCH_RETRY_DELAY", 0), mock.patch.object(
+            audit, "_assert_public_host", return_value=None
+        ), mock.patch.object(audit._OPENER, "open", side_effect=always_reset):
+            result = audit._fetch("https://example.com/", audit.BROWSER_UA)
+        self.assertEqual(calls["n"], 3)  # audit._FETCH_ATTEMPTS
+        self.assertIsNone(result["status"])
+        self.assertEqual(result["body"], b"")
+        self.assertIn("reset by peer", result["error"])
+
+    def test_run_audit_https_failure_falls_back_to_http(self):
+        site = FakeSite()
+        seen = []
+
+        def fetch(url, ua, timeout=6):
+            seen.append(url)
+            if url == "https://example.com/":
+                return _resp(url, status=None, error="timed out")
+            return site.fetch(url, ua, timeout)
+
+        with mock.patch("audit_engine.audit._fetch", fetch):
+            result = audit.run_audit("example.com")
+
+        # The audit completes over plain HTTP instead of erroring out...
+        self.assertEqual(result["domain"], "example.com")
+        self.assertIsNotNone(result["total_score"])
+        self.assertIsNone(result["error"])
+        self.assertIsNone(result["error_en"])
+        # ...the HTTPS homepage was probed first (concurrently with the
+        # speculative https text jobs), then everything refetched on the
+        # HTTP base. Order is thread-pool dependent, so membership is
+        # checked instead of positions.
+        self.assertIn("https://example.com/", seen)
+        self.assertIn("http://example.com/", seen)
+        self.assertIn("http://example.com/robots.txt", seen)
+        # Serving over HTTP is scored, not hidden: https_enabled fails
+        # while the homepage itself counts as reachable.
+        checks = _checks_by_id(result, "performance_basics")
+        self.assertEqual(checks["https_enabled"]["status"], "fail")
+        self.assertEqual(checks["homepage_status"]["status"], "pass")
+        self.assertIn(
+            "https_enabled", [issue["id"] for issue in result["top_issues"]]
+        )

@@ -18,6 +18,11 @@ Design notes:
   standard library cannot decode Brotli; virtually all servers fall back
   to gzip when it is offered, so the compression check reads the homepage
   response's Content-Encoding header.
+- ``run_audit`` has a global wall-clock budget (``AUDIT_BUDGET``); the
+  homepage and the six text/status fetches run concurrently, the three
+  bot homepage fetches follow once the homepage is confirmed reachable,
+  and any fetch still outstanding at its phase deadline degrades to a
+  ``status=None`` result instead of blocking the audit.
 - An unreachable site is a result, not an exception: ``run_audit`` returns
   ``total_score=None`` plus an ``error`` field. ``ValueError`` is reserved
   for malformed domain input.
@@ -25,21 +30,40 @@ Design notes:
 
 from __future__ import annotations
 
-import gzip
+import argparse
 import html as html_lib
 import http.client
+import ipaddress
 import json
+import random
 import re
+import socket
+import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as _FutureTimeoutError
 from datetime import datetime, timezone
+from typing import Final, Literal, Protocol, TypedDict
 
 
-FETCH_TIMEOUT = 6  # seconds per request; the whole audit stays well under ~25s
+FETCH_TIMEOUT: Final = 6.0  # seconds; cap on a single attempt's socket timeout
+# Global wall-clock budget for one run_audit call, in seconds.
+AUDIT_BUDGET = 25.0
+_PHASE_A_FRACTION = 0.6  # homepage + text/status fetches
+_FALLBACK_FRACTION = 0.8  # http fallback must finish by here
+_MIN_ATTEMPT_TIMEOUT = 0.5  # never start/sleep away the last attempt slot
+# Bound total in-flight fetches across concurrent audits (not per audit).
+_MAX_CONCURRENT_FETCHES = 32
+_FETCH_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_FETCHES)
 _MAX_BODY_BYTES = 800_000
+_MAX_DECODED_BYTES = 2_000_000  # cap after decompression; see _decode_body
+_READ_CHUNK_BYTES = 65_536
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -52,14 +76,14 @@ OAI_SEARCHBOT_UA = (
 )
 
 # Category weights for the total score; keys are stable API surface.
-CATEGORY_WEIGHTS = {
+CATEGORY_WEIGHTS: Final[dict[CategoryKey, float]] = {
     "robots_access": 0.30,
     "machine_readable": 0.25,
     "entity_structure": 0.20,
     "performance_basics": 0.15,
     "trust_contact": 0.10,
 }
-CATEGORY_LABELS = {
+CATEGORY_LABELS: Final[dict[CategoryKey, tuple[str, str]]] = {
     "robots_access": ("机器人可达性", "Bot accessibility"),
     "machine_readable": ("机器可读面", "Machine-readable surface"),
     "entity_structure": ("实体与内容结构", "Entity & content structure"),
@@ -67,7 +91,11 @@ CATEGORY_LABELS = {
     "trust_contact": ("信任与联系", "Trust & contact"),
 }
 
-_STATUS_POINTS = {"pass": 1.0, "warn": 0.5, "fail": 0.0}  # "info" is excluded
+_STATUS_POINTS: Final[dict[Literal["pass", "warn", "fail"], float]] = {
+    "pass": 1.0,
+    "warn": 0.5,
+    "fail": 0.0,
+}  # "info" is excluded from scoring
 
 _DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
@@ -80,6 +108,90 @@ _CHALLENGE_MARKERS = (
     "attention required",
     "checking your browser",
 )
+
+
+# --- Types ------------------------------------------------------------------
+# Plain dicts at runtime (JSON shape is the public contract); TypedDict gives
+# mypy the key names so a typo'd key fails type-checking, not production.
+
+Status = Literal["pass", "warn", "fail", "info"]
+
+CategoryKey = Literal[
+    "robots_access",
+    "machine_readable",
+    "entity_structure",
+    "performance_basics",
+    "trust_contact",
+]
+
+
+class FetchResult(TypedDict):
+    url: str
+    final_url: str
+    status: int | None          # None = network failure, see error
+    headers: dict[str, str]     # keys lower-cased
+    body: bytes                 # decompressed
+    elapsed: float              # seconds, whole fetch incl. retries
+    attempt_elapsed: float      # seconds, final attempt only
+    error: str | None
+
+
+class Check(TypedDict):
+    id: str
+    label_zh: str
+    label_en: str
+    status: Status
+    detail: str
+    detail_en: str
+
+
+class TopIssue(Check):
+    category: CategoryKey
+
+
+class CategoryResult(TypedDict):
+    label_zh: str
+    label_en: str
+    score: int
+    checks: list[Check]
+
+
+class RobotsGroup(TypedDict):
+    agents: set[str]                    # lower-cased user-agent tokens
+    rules: list[tuple[str, str]]        # (kind, path); kind in {"allow", "disallow"}
+
+
+class AuditContext(TypedDict):
+    home: FetchResult
+    home_text: str
+    robots: FetchResult
+    robots_groups: list[RobotsGroup]
+    llms: FetchResult
+    sitemap: FetchResult
+    ai: FetchResult
+    contact: FetchResult
+    privacy: FetchResult
+    bot_gptbot: FetchResult
+    bot_claudebot: FetchResult
+    bot_oai: FetchResult
+    jsonld_types: set[str]
+    hrefs: list[str]
+
+
+class AuditResult(TypedDict):
+    domain: str
+    total_score: int | None     # None = site unreachable, see error/error_en
+    error: str | None
+    error_en: str | None
+    categories: dict[CategoryKey, CategoryResult]
+    top_issues: list[TopIssue]
+    fetched_at: str             # ISO 8601 UTC
+
+
+class _Readable(Protocol):
+    """What _read_limited needs: HTTPResponse and HTTPError both qualify."""
+
+    def read(self, size: int = ...) -> bytes: ...
 
 
 # --- Input handling -------------------------------------------------------
@@ -111,70 +223,269 @@ def _normalize_domain(raw: str) -> str:
     return host
 
 
+# --- SSRF guard -------------------------------------------------------------
+#
+# _normalize_domain only checks syntax: an attacker-controlled domain can
+# still resolve to 127.0.0.1, 169.254.169.254 (cloud metadata) or any
+# RFC1918 address. Every outbound fetch therefore re-validates the host
+# after DNS resolution, and every redirect hop is re-validated the same
+# way (plus: no https->http downgrade). NOTE: pre-resolution cannot
+# fully stop DNS rebinding (the check and the connect resolve
+# separately); an egress firewall/proxy denying non-public ranges
+# remains the primary defence when this engine is exposed publicly.
+
+_MAX_REDIRECTS = 5
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+class _BlockedHostError(ValueError):
+    """The fetch target was refused by the SSRF guard (never retried)."""
+
+
+# Ranges some Python versions classify inconsistently via is_global /
+# is_private; deny them explicitly. A public website never legitimately
+# resolves into any of these.
+_EXPLICIT_BLOCKED_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "100.64.0.0/10",  # CGNAT shared address space
+        "192.0.0.0/24",  # IETF protocol assignments
+        "192.0.2.0/24",  # TEST-NET-1 (documentation)
+        "198.18.0.0/15",  # benchmarking
+        "198.51.100.0/24",  # TEST-NET-2 (documentation)
+        "203.0.113.0/24",  # TEST-NET-3 (documentation)
+        "240.0.0.0/4",  # reserved (incl. 255.255.255.255)
+        "2001:db8::/32",  # documentation
+    )
+)
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.sixtofour is not None or ip.teredo is not None:
+            return False  # tunnelled forms can embed a private IPv4 target
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped  # ::ffff:127.0.0.1 must be judged as IPv4
+    if any(
+        ip.version == network.version and ip in network
+        for network in _EXPLICIT_BLOCKED_NETWORKS
+    ):
+        return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_reserved
+        and not ip.is_multicast
+        and not ip.is_unspecified
+    )
+
+
+def _assert_public_host(host: str, port: int) -> None:
+    """Raise _BlockedHostError unless every resolved address is public."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise _BlockedHostError("域名解析失败") from exc
+    if not infos:
+        raise _BlockedHostError("域名解析失败")
+    for info in infos:
+        # sockaddr[0] may carry a zone id (fe80::1%eth0); strip it first.
+        ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if not _is_public_ip(ip):
+            # Do not echo the host or address: that would aid probing.
+            raise _BlockedHostError("域名解析到非公网地址，已拒绝")
+
+
+def _validate_fetch_url(url: str) -> None:
+    """SSRF-validate one outbound URL (initial fetch or redirect hop)."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in _DEFAULT_PORTS or not parts.hostname:
+        raise _BlockedHostError("抓取目标已被拒绝")
+    if parts.username or parts.password:
+        raise _BlockedHostError("抓取目标已被拒绝")
+    try:
+        ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        pass  # a domain name, as expected
+    else:
+        raise _BlockedHostError("抓取目标已被拒绝")  # IP-literal host
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise _BlockedHostError("抓取目标已被拒绝") from exc
+    default_port = _DEFAULT_PORTS[parts.scheme]
+    if port is not None and port != default_port:
+        raise _BlockedHostError("抓取目标已被拒绝")  # non-standard port
+    _assert_public_host(parts.hostname, default_port)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to SSRF-validated http(s) targets.
+
+    Cross-host redirects stay allowed (apex -> www, domain migrations)
+    as long as the target is public; https->http downgrades are not.
+    """
+
+    max_redirections = _MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urllib.parse.urlsplit(newurl)
+        current_scheme = (
+            urllib.parse.urlsplit(req.full_url).scheme.lower() if req else ""
+        )
+        if current_scheme == "https" and parts.scheme.lower() == "http":
+            # URLError (not ValueError) so _fetch's existing branch
+            # reports it sanitised and _is_retryable does not retry.
+            raise urllib.error.URLError("redirect blocked (https downgrade)")
+        if parts.hostname and "%" in parts.hostname:  # IPv6 zone id
+            raise urllib.error.URLError("redirect blocked (zone id)")
+        _validate_fetch_url(newurl)  # raises _BlockedHostError
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# ProxyHandler({}) : never inherit http_proxy/https_proxy from the
+# environment -- a proxy would resolve DNS itself and bypass the guard.
+# Configure a proxy explicitly here if a deployment needs one, and let
+# the proxy/egress firewall enforce the non-public ranges then.
+_OPENER = urllib.request.build_opener(
+    _SafeRedirectHandler(),
+    urllib.request.ProxyHandler({}),
+)
+
+
 # --- Fetch layer (patched by tests) ---------------------------------------
 
 
+def _inflate_capped(raw: bytes, wbits: int) -> bytes | None:
+    """Inflate at most ``_MAX_DECODED_BYTES``; ``None`` if the stream is invalid.
+
+    Output beyond the cap is discarded (left in ``unconsumed_tail``), never
+    materialised, so a small highly-compressible body cannot expand without
+    bound in memory. A truncated stream yields its decompressed prefix
+    instead of raising: an egress proxy once cut a gzip response short
+    mid-body (A02c, observed at 8029 bytes), and keeping the prefix keeps
+    the audit usable instead of failing the run. Concatenated gzip members
+    (``unused_data`` after end-of-stream) are followed until the cap,
+    matching ``gzip.decompress``. An empty-but-valid stream returns
+    ``b""``, distinct from the ``None`` invalid-stream signal, so callers
+    do not mistake a legitimate empty response for a decode failure.
+    """
+    out = bytearray()
+    data = raw
+    completed = False  # at least one member reached end-of-stream
+    while data and len(out) < _MAX_DECODED_BYTES:
+        decoder = zlib.decompressobj(wbits)
+        try:
+            out += decoder.decompress(data, _MAX_DECODED_BYTES - len(out))
+        except zlib.error:
+            return bytes(out) if out or completed else None
+        completed = completed or decoder.eof
+        if wbits != 31:
+            break  # zlib/raw-deflate: unused_data is trailing junk, not a member
+        data = decoder.unused_data
+    return bytes(out)
+
+
 def _decode_body(raw: bytes, content_encoding: str) -> bytes:
+    """Decode a response body; the result never exceeds ``_MAX_DECODED_BYTES``."""
     encoding = (content_encoding or "").lower()
-    try:
-        if "gzip" in encoding:
-            try:
-                return gzip.decompress(raw)
-            except (OSError, EOFError, zlib.error):
-                # Truncated gzip stream: an egress proxy cut the response
-                # short mid-body (A02c — observed cut at 8029 bytes).
-                # gzip.decompress raises EOFError on a truncated stream,
-                # which the old handler did not catch, so the exception
-                # escaped _fetch and failed the whole audit. A streaming
-                # decoder still yields the decompressed prefix, which
-                # keeps the audit usable instead of failing the run.
-                return zlib.decompressobj(31).decompress(raw)
-        if "deflate" in encoding:
-            try:
-                return zlib.decompress(raw)
-            except zlib.error:
-                return zlib.decompress(raw, -zlib.MAX_WBITS)
-    except (OSError, EOFError, zlib.error):
-        return raw
-    return raw
+    if "gzip" in encoding:
+        decoded = _inflate_capped(raw, 31)
+        return raw[:_MAX_DECODED_BYTES] if decoded is None else decoded
+    if "deflate" in encoding:
+        decoded = _inflate_capped(raw, zlib.MAX_WBITS)
+        if decoded is None:  # not zlib-wrapped; try raw deflate
+            decoded = _inflate_capped(raw, -zlib.MAX_WBITS)
+        return raw[:_MAX_DECODED_BYTES] if decoded is None else decoded
+    return raw[:_MAX_DECODED_BYTES]
+
 
 
 # How many times _fetch retries one URL when the connection is cut short
 # or reset (egress proxy flakiness, A02c). HTTP status responses
 # (including HTTPError) are final and are never retried.
 _FETCH_ATTEMPTS = 3
-_FETCH_RETRY_DELAY = 0.5  # seconds; doubled on the second retry
+_FETCH_RETRY_DELAY = 0.5  # base seconds; jitter cap doubles per retry
 
 
-def _read_limited(stream) -> tuple[bytes, bool]:
-    """Read up to _MAX_BODY_BYTES; return (raw, truncated).
+def _read_limited(
+    stream: _Readable, deadline: float | None = None
+) -> tuple[bytes, bool]:
+    """Read up to _MAX_BODY_BYTES in chunks; return (raw, truncated).
 
-    When the connection is cut short mid-body, ``http.client`` raises
+    Chunked so a slow-drip body cannot outlive ``deadline``: the
+    deadline is checked between chunks and whatever arrived is
+    returned with ``truncated=True`` for the caller to salvage. When
+    the connection is cut short mid-body, ``http.client`` raises
     IncompleteRead — its ``partial`` attribute still holds the bytes
-    that arrived, which the caller can salvage.
+    that arrived, which are appended the same way.
     """
-    try:
-        return stream.read(_MAX_BODY_BYTES), False
-    except http.client.IncompleteRead as exc:
-        return exc.partial or b"", True
+    chunks: list[bytes] = []
+    total = 0
+    read1 = getattr(stream, "read1", None)
+    while total < _MAX_BODY_BYTES:
+        if deadline is not None and time.monotonic() >= deadline:
+            return b"".join(chunks), True
+        want = min(_READ_CHUNK_BYTES, _MAX_BODY_BYTES - total)
+        try:
+            chunk = read1(want) if read1 is not None else stream.read(want)
+        except http.client.IncompleteRead as exc:
+            if exc.partial:
+                chunks.append(exc.partial[: _MAX_BODY_BYTES - total])
+            return b"".join(chunks), True
+        if not chunk:
+            return b"".join(chunks), False
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks), False
 
 
 def _is_retryable(exc: BaseException) -> bool:
     """True for transient connection failures worth one more attempt."""
     if isinstance(
         exc,
-        (http.client.RemoteDisconnected, TimeoutError, ConnectionResetError),
+        (http.client.RemoteDisconnected, TimeoutError, ConnectionError),
     ):
         return True
     reason = getattr(exc, "reason", None)
-    return isinstance(reason, (TimeoutError, ConnectionResetError))
+    # ConnectionError covers reset/aborted/broken-pipe. DNS failures
+    # (gaierror) are plain OSError and stay non-retryable.
+    return isinstance(reason, (TimeoutError, ConnectionError))
 
 
-def _fetch(url: str, ua: str, timeout: int = FETCH_TIMEOUT) -> dict:
+def _retry_delay(attempt: int, deadline: float) -> float:
+    """Full-jitter backoff that never consumes the last attempt's slot.
+
+    Parallel fetches against one host failing together used to retry
+    together on the same fixed schedule, doubling instantaneous load
+    on the origin (and tripping WAFs); jitter decorrelates them.
+    """
+    cap = min(2.0, _FETCH_RETRY_DELAY * 2**attempt)
+    remaining = deadline - time.monotonic()
+    return max(
+        0.0, min(random.uniform(0, cap), remaining - _MIN_ATTEMPT_TIMEOUT)
+    )
+
+
+def _fetch(url: str, ua: str, timeout: float = FETCH_TIMEOUT) -> FetchResult:
     """GET ``url`` and return a plain dict; network errors never raise.
 
+    ``timeout`` is the total budget in seconds for this fetch,
+    including retries and backoff sleeps — not a per-attempt timeout.
+    Each attempt's socket timeout is capped at ``FETCH_TIMEOUT`` and
+    at the budget remaining. (Previously the default allowed
+    3 attempts x 6s + sleeps = 19.5s; ``run_audit`` now passes the
+    remaining audit budget explicitly.) The target is SSRF-validated
+    before connecting and on every redirect hop; a refused target is
+    a failed fetch (``status=None``), never an exception.
+
     Keys: url, final_url, status (int or None), headers (lower-cased),
-    body (bytes, decompressed), elapsed (seconds), error (str or None).
+    body (bytes, decompressed), elapsed (seconds, whole fetch),
+    attempt_elapsed (seconds, final attempt only — what response-time
+    scoring reads, so proxy retries are not scored as site slowness),
+    error (str or None).
 
     A response cut short by the network (egress proxy, A02c) is retried;
     if every attempt is cut short, the longest partial body received is
@@ -182,15 +493,23 @@ def _fetch(url: str, ua: str, timeout: int = FETCH_TIMEOUT) -> dict:
     returned with its HTTP status instead of failing the fetch.
     """
     started = time.monotonic()
-    result = {
+    deadline = started + max(timeout, 0.0)
+    result: FetchResult = {
         "url": url,
         "final_url": url,
         "status": None,
         "headers": {},
         "body": b"",
         "elapsed": 0.0,
+        "attempt_elapsed": 0.0,
         "error": None,
     }
+    try:
+        _validate_fetch_url(url)
+    except _BlockedHostError as exc:
+        result["error"] = str(exc)
+        result["elapsed"] = round(time.monotonic() - started, 3)
+        return result
     request = urllib.request.Request(
         url,
         headers={
@@ -201,60 +520,116 @@ def _fetch(url: str, ua: str, timeout: int = FETCH_TIMEOUT) -> dict:
         },
     )
     best_raw = b""
-    best_snapshot = None
-    last_error = None
+    best_snapshot: tuple[int | None, str, dict[str, str]] | None = None
+    last_error: str | None = None
     for attempt in range(_FETCH_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            last_error = last_error or (
+                "connection timed out (fetch deadline exceeded)"
+            )
+            break
+        if not _FETCH_SLOTS.acquire(timeout=remaining):
+            last_error = (
+                "connection timed out waiting for a fetch concurrency slot"
+            )
+            break
+        attempt_started = time.monotonic()
+        retry = False
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                result["status"] = response.status
-                result["final_url"] = response.geturl()
-                result["headers"] = {
-                    key.lower(): value for key, value in response.headers.items()
-                }
-                raw, truncated = _read_limited(response)
-                if truncated:
-                    if len(raw) > len(best_raw):
-                        best_raw = raw
-                        best_snapshot = (
-                            result["status"],
-                            result["final_url"],
-                            dict(result["headers"]),
-                        )
-                    last_error = f"incomplete read ({len(raw)} bytes)"
-                    if attempt < _FETCH_ATTEMPTS - 1:
-                        time.sleep(_FETCH_RETRY_DELAY * (attempt + 1))
-                        continue
-                    break
-                result["body"] = _decode_body(
-                    raw, result["headers"].get("content-encoding", "")
+            try:
+                attempt_timeout = min(
+                    FETCH_TIMEOUT, deadline - attempt_started
                 )
+                if attempt_timeout <= 0:
+                    raise TimeoutError(
+                        "connection timed out (fetch deadline exceeded)"
+                    )
+                with _OPENER.open(
+                    request, timeout=attempt_timeout
+                ) as response:
+                    result["status"] = response.status
+                    result["final_url"] = response.geturl()
+                    result["headers"] = {
+                        key.lower(): value
+                        for key, value in response.headers.items()
+                    }
+                    raw, truncated = _read_limited(response, deadline)
+                    if truncated:
+                        if len(raw) > len(best_raw):
+                            best_raw = raw
+                            best_snapshot = (
+                                result["status"],
+                                result["final_url"],
+                                dict(result["headers"]),
+                            )
+                        last_error = f"incomplete read ({len(raw)} bytes)"
+                        retry = attempt < _FETCH_ATTEMPTS - 1
+                    else:
+                        result["body"] = _decode_body(
+                            raw,
+                            result["headers"].get("content-encoding", ""),
+                        )
+                        result["elapsed"] = round(
+                            time.monotonic() - started, 3
+                        )
+                        return result
+            except _BlockedHostError as exc:
+                # A redirect hop was refused: discard any salvaged
+                # partial body and report a failed fetch.
+                result["status"] = None
+                result["headers"] = {}
+                result["body"] = b""
+                result["error"] = str(exc)
                 result["elapsed"] = round(time.monotonic() - started, 3)
                 return result
-        except urllib.error.HTTPError as exc:
-            result["status"] = exc.code
-            result["final_url"] = exc.geturl() or url
-            if exc.headers is not None:
-                result["headers"] = {
-                    key.lower(): value for key, value in exc.headers.items()
-                }
-            try:
-                raw, _truncated = _read_limited(exc)
-                result["body"] = _decode_body(
-                    raw, result["headers"].get("content-encoding", "")
+            except urllib.error.HTTPError as exc:
+                result["status"] = exc.code
+                result["final_url"] = exc.geturl() or url
+                if exc.headers is not None:
+                    result["headers"] = {
+                        key.lower(): value
+                        for key, value in exc.headers.items()
+                    }
+                try:
+                    raw, _truncated = _read_limited(exc, deadline)
+                    result["body"] = _decode_body(
+                        raw, result["headers"].get("content-encoding", "")
+                    )
+                except Exception:
+                    result["body"] = b""
+                result["elapsed"] = round(time.monotonic() - started, 3)
+                return result
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+            ) as exc:
+                last_error = str(getattr(exc, "reason", exc))
+                retry = (
+                    _is_retryable(exc) and attempt < _FETCH_ATTEMPTS - 1
                 )
-            except Exception:
-                result["body"] = b""
-            result["elapsed"] = round(time.monotonic() - started, 3)
-            return result
-        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-            last_error = str(getattr(exc, "reason", exc))
-            if _is_retryable(exc) and attempt < _FETCH_ATTEMPTS - 1:
-                time.sleep(_FETCH_RETRY_DELAY * (attempt + 1))
-                continue
-            result["error"] = last_error
+                if not retry:
+                    result["error"] = last_error
+        finally:
+            # Runs before any return above propagates, so
+            # attempt_elapsed is set on every exit path. The slot is
+            # released before the backoff sleep below.
+            result["attempt_elapsed"] = round(
+                time.monotonic() - attempt_started, 3
+            )
+            _FETCH_SLOTS.release()
+        if not retry:
             break
+        if deadline - time.monotonic() <= _MIN_ATTEMPT_TIMEOUT:
+            break
+        delay = _retry_delay(attempt, deadline)
+        if delay > 0:
+            time.sleep(delay)
     if best_raw:
         # Every attempt was cut short: salvage the longest partial body.
+        assert best_snapshot is not None  # guarded by best_raw
         status, final_url, headers = best_snapshot
         result["status"] = status
         result["final_url"] = final_url
@@ -275,7 +650,16 @@ def _fetch(url: str, ua: str, timeout: int = FETCH_TIMEOUT) -> dict:
     return result
 
 
+
 _ERROR_DETAILS = (
+    (
+        ("redirect blocked",),
+        ("重定向目标不安全，已拒绝", "the redirect target was blocked as unsafe"),
+    ),
+    (
+        ("非公网",),
+        ("域名解析到非公网地址，已拒绝", "the domain resolves to a non-public address and was blocked"),
+    ),
     (
         ("name or service not known", "name resolution", "getaddrinfo", "nodename nor servname"),
         ("域名解析失败", "the domain name could not be resolved"),
@@ -306,7 +690,7 @@ def _describe_error(reason: str) -> tuple[str, str]:
     return ("网络连接失败", "a network error occurred")
 
 
-def _text(resp: dict) -> str:
+def _text(resp: FetchResult) -> str:
     if resp["status"] is None or not resp["body"]:
         return ""
     charset = "utf-8"
@@ -319,7 +703,7 @@ def _text(resp: dict) -> str:
         return resp["body"].decode("utf-8", errors="replace")
 
 
-def _looks_like_challenge(resp: dict) -> bool:
+def _looks_like_challenge(resp: FetchResult) -> bool:
     if resp["headers"].get("cf-mitigated", "").lower() == "challenge":
         return True
     text = _text(resp).lower()
@@ -329,10 +713,10 @@ def _looks_like_challenge(resp: dict) -> bool:
 # --- robots.txt ------------------------------------------------------------
 
 
-def _parse_robots(text: str) -> list[dict]:
+def _parse_robots(text: str) -> list[RobotsGroup]:
     """Return groups: [{"agents": {lower token,...}, "rules": [(kind, path)]}]."""
-    groups: list[dict] = []
-    current: dict | None = None
+    groups: list[RobotsGroup] = []
+    current: RobotsGroup | None = None
     for raw_line in text.splitlines():
         line = raw_line.split("#", 1)[0].strip()
         if not line or ":" not in line:
@@ -349,7 +733,7 @@ def _parse_robots(text: str) -> list[dict]:
     return groups
 
 
-def _robots_allows(groups: list[dict], agent: str, path: str = "/") -> bool:
+def _robots_allows(groups: list[RobotsGroup], agent: str, path: str = "/") -> bool:
     """Longest-match robots evaluation for one agent token and path."""
     matched = [g for g in groups if agent.lower() in g["agents"]]
     if not matched:
@@ -400,7 +784,7 @@ def _meta_content(text: str, name: str) -> str:
 def _jsonld_types(text: str) -> set[str]:
     types: set[str] = set()
 
-    def collect(node) -> None:
+    def collect(node: object) -> None:
         if isinstance(node, dict):
             node_type = node.get("@type")
             if isinstance(node_type, str):
@@ -432,10 +816,10 @@ def _check(
     check_id: str,
     label_zh: str,
     label_en: str,
-    status: str,
+    status: Status,
     detail: str,
     detail_en: str = "",
-) -> dict:
+) -> Check:
     return {
         "id": check_id,
         "label_zh": label_zh,
@@ -446,15 +830,22 @@ def _check(
     }
 
 
-def _score_checks(checks: list[dict]) -> int:
-    earned = sum(_STATUS_POINTS[c["status"]] for c in checks if c["status"] != "info")
-    applicable = sum(1 for c in checks if c["status"] != "info")
+def _score_checks(checks: list[Check]) -> int:
+    earned = 0.0
+    applicable = 0
+    for check in checks:
+        status = check["status"]
+        if status == "info":
+            continue
+        earned += _STATUS_POINTS[status]
+        applicable += 1
     if applicable == 0:
         return 0
     return round(100 * earned / applicable)
 
 
-def _bot_fetch_check(check_id: str, label_zh: str, label_en: str, resp: dict) -> dict:
+
+def _bot_fetch_check(check_id: str, label_zh: str, label_en: str, resp: FetchResult) -> Check:
     if resp["status"] is None:
         return _check(check_id, label_zh, label_en, "warn", f"实测抓取失败：{resp['error']}", f"Live fetch failed: {resp['error']}")
     if resp["status"] in (401, 403):
@@ -472,9 +863,9 @@ def _bot_fetch_check(check_id: str, label_zh: str, label_en: str, resp: dict) ->
     return _check(check_id, label_zh, label_en, "warn", f"实测抓取状态异常：HTTP {resp['status']}", f"Live fetch returned an unexpected status: HTTP {resp['status']}")
 
 
-def _robots_checks(ctx: dict) -> list[dict]:
+def _robots_checks(ctx: AuditContext) -> list[Check]:
     resp = ctx["robots"]
-    checks = []
+    checks: list[Check] = []
     exists = resp["status"] == 200
     checks.append(
         _check(
@@ -527,8 +918,8 @@ def _robots_checks(ctx: dict) -> list[dict]:
     return checks
 
 
-def _machine_checks(ctx: dict) -> list[dict]:
-    checks = []
+def _machine_checks(ctx: AuditContext) -> list[Check]:
+    checks: list[Check] = []
     llms = ctx["llms"]
     llms_text = _text(llms)
     if llms["status"] == 200:
@@ -620,9 +1011,9 @@ def _machine_checks(ctx: dict) -> list[dict]:
     return checks
 
 
-def _structure_checks(ctx: dict) -> list[dict]:
+def _structure_checks(ctx: AuditContext) -> list[Check]:
     text = ctx["home_text"]
-    checks = []
+    checks: list[Check] = []
     title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
     title = _clean_text(title_match.group(1)) if title_match else ""
     if not title:
@@ -696,9 +1087,9 @@ def _structure_checks(ctx: dict) -> list[dict]:
     return checks
 
 
-def _performance_checks(ctx: dict) -> list[dict]:
+def _performance_checks(ctx: AuditContext) -> list[Check]:
     home = ctx["home"]
-    checks = []
+    checks: list[Check] = []
     if home["final_url"].startswith("https://"):
         checks.append(_check("https_enabled", "HTTPS", "HTTPS enabled", "pass", "首页经 HTTPS 提供", "The homepage is served over HTTPS"))
     else:
@@ -714,7 +1105,9 @@ def _performance_checks(ctx: dict) -> list[dict]:
         checks.append(
             _check("homepage_status", "首页可访问", "Homepage reachable", "fail", f"首页返回 HTTP {status}", f"Homepage returns HTTP {status}")
         )
-    elapsed = home["elapsed"]
+    # Final attempt only: elapsed includes retries/backoff, which is
+    # proxy flakiness, not site slowness. .get keeps old fakes working.
+    elapsed = home.get("attempt_elapsed", home["elapsed"])
     if elapsed <= 1.0:
         checks.append(_check("response_time", "首页响应时间", "Homepage response time", "pass", f"响应时间 {elapsed:.2f}s", f"Response time {elapsed:.2f}s"))
     elif elapsed <= 2.5:
@@ -743,10 +1136,10 @@ def _performance_checks(ctx: dict) -> list[dict]:
     return checks
 
 
-def _trust_checks(ctx: dict) -> list[dict]:
+def _trust_checks(ctx: AuditContext) -> list[Check]:
     hrefs = ctx["hrefs"]
     lowered = [h.lower() for h in hrefs]
-    checks = []
+    checks: list[Check] = []
     has_mailto = any(h.startswith("mailto:") for h in lowered)
     has_contact_link = any("contact" in h or "联系" in h for h in lowered)
     if has_mailto or has_contact_link or ctx["contact"]["status"] == 200:
@@ -784,55 +1177,176 @@ def _trust_checks(ctx: dict) -> list[dict]:
 # --- Entry point -------------------------------------------------------------
 
 
-def run_audit(domain: str) -> dict:
-    """Audit ``domain`` and return the structured result described above.
-
-    Raises ValueError only for malformed input; an unreachable site yields
-    ``total_score=None`` with an ``error`` message instead.
-    """
-    host = _normalize_domain(domain)
-    fetched_at = datetime.now(timezone.utc).isoformat()
-
-    home = _fetch(f"https://{host}/", BROWSER_UA, timeout=FETCH_TIMEOUT)
-    base = f"https://{host}"
-    if home["status"] is None:
-        fallback = _fetch(f"http://{host}/", BROWSER_UA, timeout=FETCH_TIMEOUT)
-        if fallback["status"] is None:
-            reason = home["error"] or fallback["error"] or ""
-            reason_zh, reason_en = _describe_error(reason)
-            return {
-                "domain": host,
-                "total_score": None,
-                "error": f"无法访问该站点（{reason_zh}）",
-                "error_en": f"The site could not be reached ({reason_en})",
-                "categories": {},
-                "top_issues": [],
-                "fetched_at": fetched_at,
-            }
-        home, base = fallback, f"http://{host}"
-
-    jobs = {
+def _text_jobs(base: str) -> dict[str, tuple[str, str]]:
+    """Text/status fetches that only depend on ``base`` (phase A)."""
+    return {
         "robots": (f"{base}/robots.txt", BROWSER_UA),
         "llms": (f"{base}/llms.txt", BROWSER_UA),
         "sitemap": (f"{base}/sitemap.xml", BROWSER_UA),
         "ai": (f"{base}/ai.txt", BROWSER_UA),
         "contact": (f"{base}/contact", BROWSER_UA),
         "privacy": (f"{base}/privacy", BROWSER_UA),
+    }
+
+
+def _bot_jobs(base: str) -> dict[str, tuple[str, str]]:
+    """Bot homepage fetches; sent only after the homepage is confirmed."""
+    return {
         "bot_gptbot": (f"{base}/", GPTBOT_UA),
         "bot_claudebot": (f"{base}/", CLAUDEBOT_UA),
         "bot_oai": (f"{base}/", OAI_SEARCHBOT_UA),
     }
-    fetched: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+
+
+def _remaining(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
+
+
+def _deadline_response(url: str, budget: float) -> FetchResult:
+    """Degraded fetch result for work outstanding at its deadline."""
+    return {
+        "url": url,
+        "final_url": url,
+        "status": None,
+        "headers": {},
+        "body": b"",
+        "elapsed": round(budget, 3),
+        "attempt_elapsed": 0.0,
+        "error": "connection timed out (audit deadline exceeded)",
+    }
+
+
+def _collect(
+    futures: dict, jobs: dict[str, tuple[str, str]], deadline: float, budget: float
+) -> dict[str, FetchResult]:
+    """Collect futures by ``deadline``; stragglers degrade, not block."""
+    fetched: dict[str, FetchResult] = {}
+    for name, future in futures.items():
+        try:
+            fetched[name] = future.result(timeout=_remaining(deadline))
+        except _FutureTimeoutError:
+            # A future that finished during the wait still counts;
+            # only genuinely outstanding work degrades to status=None,
+            # which the existing checks already handle as unreachable.
+            fetched[name] = (
+                future.result()
+                if future.done()
+                else _deadline_response(jobs[name][0], budget)
+            )
+    return fetched
+
+
+def _run_jobs(
+    jobs: dict[str, tuple[str, str]], deadline: float, budget: float
+) -> dict[str, FetchResult]:
+    pool = ThreadPoolExecutor(
+        max_workers=len(jobs), thread_name_prefix="audit-fetch"
+    )
+    try:
         futures = {
-            name: pool.submit(_fetch, url, ua, FETCH_TIMEOUT)
+            name: pool.submit(_fetch, url, ua, _remaining(deadline))
             for name, (url, ua) in jobs.items()
         }
-        for name, future in futures.items():
-            fetched[name] = future.result()
+        return _collect(futures, jobs, deadline, budget)
+    finally:
+        # Never wait for stragglers: their _fetch budget ends at the
+        # same deadline, so they self-terminate; cancel_futures drops
+        # any that never started, and _FETCH_SLOTS bounds the rest.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def run_audit(domain: str, budget: float = AUDIT_BUDGET) -> AuditResult:
+    """Audit ``domain`` and return the structured result described above.
+
+    Raises ValueError only for malformed input; an unreachable site yields
+    ``total_score=None`` with an ``error`` message instead.
+
+    ``budget`` is the global wall-clock budget in seconds. Phase A
+    (homepage + six text/status fetches, concurrently) gets the first
+    60%; the three bot fetches get the remainder, so a slow homepage
+    cannot starve them. An http fallback must finish by 80%, leaving
+    the final 20% to refetch on the http base. Fetches outstanding at
+    their phase deadline degrade to ``status=None`` instead of
+    extending the audit. The bound is soft only where a single socket
+    operation (or a patched ``_fetch`` ignoring ``timeout``) overruns.
+    """
+    if budget <= 0:
+        raise ValueError("budget 必须为正数")
+    host = _normalize_domain(domain)
+    fetched_at = datetime.now(timezone.utc).isoformat()
+    started = time.monotonic()
+    deadline = started + budget
+    phase_a_deadline = started + budget * _PHASE_A_FRACTION
+
+    base = f"https://{host}"
+    text_jobs = _text_jobs(base)
+    pool = ThreadPoolExecutor(
+        max_workers=len(text_jobs) + 1, thread_name_prefix="audit-fetch"
+    )
+    try:
+        # Speculative https base: text/status URLs only depend on
+        # ``base``, so they run with the homepage instead of after it.
+        home_future = pool.submit(
+            _fetch, f"{base}/", BROWSER_UA, _remaining(phase_a_deadline)
+        )
+        text_futures = {
+            name: pool.submit(
+                _fetch, url, ua, _remaining(phase_a_deadline)
+            )
+            for name, (url, ua) in text_jobs.items()
+        }
+        home_timed_out = False
+        try:
+            home = home_future.result(timeout=_remaining(phase_a_deadline))
+        except _FutureTimeoutError:
+            home = _deadline_response(f"{base}/", budget)
+            home_timed_out = True
+        if home["status"] is None:
+            fallback = None
+            fallback_deadline = started + budget * _FALLBACK_FRACTION
+            if (
+                not home_timed_out
+                and _remaining(fallback_deadline) > _MIN_ATTEMPT_TIMEOUT
+            ):
+                # Caller thread; any https text stragglers are bounded
+                # by the phase-A deadline and _FETCH_SLOTS.
+                fallback = _fetch(
+                    f"http://{host}/",
+                    BROWSER_UA,
+                    _remaining(fallback_deadline),
+                )
+            if fallback is None or fallback["status"] is None:
+                reason = home["error"] or (fallback or {}).get("error") or ""
+                reason_zh, reason_en = _describe_error(reason)
+                return {
+                    "domain": host,
+                    "total_score": None,
+                    "error": f"无法访问该站点（{reason_zh}）",
+                    "error_en": f"The site could not be reached ({reason_en})",
+                    "categories": {},
+                    "top_issues": [],
+                    "fetched_at": fetched_at,
+                }
+            home, base = fallback, f"http://{host}"
+            # https text results are for the wrong scheme; refetch all
+            # nine on the http base inside the remaining budget. This
+            # path is rare and previously cost up to ~58.5s serially.
+            fetched: dict[str, FetchResult] = _run_jobs(
+                {**_text_jobs(base), **_bot_jobs(base)}, deadline, budget
+            )
+        else:
+            fetched = _collect(
+                text_futures, text_jobs, phase_a_deadline, budget
+            )
+            # Bots only after the homepage is confirmed reachable:
+            # avoids a 4x homepage burst against a WAF. Peak same-host
+            # concurrency is 7, then 3 (previously 9 at once).
+            fetched.update(_run_jobs(_bot_jobs(base), deadline, budget))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     home_text = _text(home)
-    ctx = {
+    ctx: AuditContext = {
         "home": home,
         "home_text": home_text,
         "robots": fetched["robots"],
@@ -849,17 +1363,17 @@ def run_audit(domain: str) -> dict:
         "hrefs": _hrefs(home_text),
     }
 
-    builders = {
+    builders: dict[CategoryKey, Callable[[AuditContext], list[Check]]] = {
         "robots_access": _robots_checks,
         "machine_readable": _machine_checks,
         "entity_structure": _structure_checks,
         "performance_basics": _performance_checks,
         "trust_contact": _trust_checks,
     }
-    categories: dict[str, dict] = {}
+    categories: dict[CategoryKey, CategoryResult] = {}
     weighted_points = 0.0
     weight_total = 0.0
-    issue_pool: list[tuple[int, float, dict]] = []
+    issue_pool: list[tuple[int, float, TopIssue]] = []
     for key, builder in builders.items():
         checks = builder(ctx)
         score = _score_checks(checks)
@@ -876,16 +1390,31 @@ def run_audit(domain: str) -> dict:
         for check in checks:
             if check["status"] in ("fail", "warn"):
                 severity = 0 if check["status"] == "fail" else 1
-                issue_pool.append((severity, -CATEGORY_WEIGHTS[key], {**check, "category": key}))
+                issue_pool.append((
+                    severity,
+                    -CATEGORY_WEIGHTS[key],
+                    TopIssue(
+                        id=check["id"],
+                        label_zh=check["label_zh"],
+                        label_en=check["label_en"],
+                        status=check["status"],
+                        detail=check["detail"],
+                        detail_en=check["detail_en"],
+                        category=key,
+                    ),
+                ))
     issue_pool.sort(key=lambda item: (item[0], item[1]))
     total_score = round(weighted_points / weight_total) if weight_total else 0
     return {
         "domain": host,
         "total_score": total_score,
+        "error": None,
+        "error_en": None,
         "categories": categories,
         "top_issues": [item[2] for item in issue_pool[:5]],
         "fetched_at": fetched_at,
     }
+
 
 
 # --- CLI ---------------------------------------------------------------------
@@ -896,17 +1425,35 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     import sys
 
+    from .export import render_audit
+
     parser = argparse.ArgumentParser(
         description="Run the Negency AI visibility audit (v1 engine) for a domain."
     )
     parser.add_argument("domain", help="Domain to audit, e.g. example.com")
+    parser.add_argument("--format", default="json",
+                        choices=("json", "csv", "md", "markdown"),
+                        help="Output format (default: json)")
+    parser.add_argument("--lang", default="zh", choices=("zh", "en"),
+                        help="Markdown language (default: zh)")
+    parser.add_argument("--output", default=None,
+                        help="Write to this file instead of stdout")
     args = parser.parse_args(argv)
     try:
         result = run_audit(args.domain)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    rendered = render_audit(result, format=args.format, lang=args.lang)
+    if args.output:
+        try:
+            with open(args.output, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(rendered)
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        sys.stdout.write(rendered)
     return 0
 
 

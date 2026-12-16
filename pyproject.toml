@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-visibility-standard"
+dynamic = ["version"]
+description = "Open standard and reference audit engine for AI visibility (GEO): how AI crawlers and answer engines see a website."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []            # 纯标准库是卖点（audit.py L12-14），保持零运行时依赖
+
+[tool.setuptools.dynamic]
+version = { attr = "audit_engine.__version__" }   # 单一数据源，见 §3
+
+[tool.setuptools.packages.find]
+include = ["audit_engine*", "metrics*"]
+
+[tool.ruff]
+line-length = 100            # L2：双语长串，88 会逼出大量无意义折行
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RET", "BLE", "PLC0415"]
+# E501 先不开：存量 61 行 >120 字符，格式化单独 commit（L2）落地后再开
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+files = "audit_engine"       # metrics/ 暂不纳入，待其单独标注后再扩
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_untyped_defs = true # 先堵 T4 类新增；strict 全开等 TypedDict 落地后分步走

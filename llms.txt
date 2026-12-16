@@ -1,0 +1,36 @@
+# AI Visibility Standard
+
+> Open methodology, formulas and reference code for measuring what AI engines
+> actually say about a brand — mentions, citations, rank and accuracy in AI
+> answers, per engine and per language, with confidence intervals. It measures
+> outcomes, not website "readiness" artifacts. No blended score. MIT licensed,
+> zero dependencies, Python 3.10+. Built by Negency (https://www.negency.com).
+
+## Core documents
+
+- [README](https://raw.githubusercontent.com/ieyer/ai-visibility-standard/main/README.md): What the standard measures, the three layers (A gates / B outcome profile / C conditional), quick start, honest limits.
+- [README (中文)](https://raw.githubusercontent.com/ieyer/ai-visibility-standard/main/README.zh.md): Chinese README; same scope, plus provenance of the v1 audit engine.
+- [STANDARD.md](https://raw.githubusercontent.com/ieyer/ai-visibility-standard/main/STANDARD.md): The v2 standard in full (Chinese): Layer A binary gates, Layer B eight outcome dimensions, Layer C conditional dimensions, China panel (pilot), sampling and reporting discipline, gap-to-fix mapping. Status: v2.0.1 (editorial revision, frozen with the whitepaper).
+- [Whitepaper v1.1 — English executive summary](https://raw.githubusercontent.com/ieyer/ai-visibility-standard/main/whitepaper/whitepaper-en.md): Why readiness scores do not predict citations; key figures with sources; contents of the full Chinese text.
+- [Whitepaper v1.1 — 中文全文](https://raw.githubusercontent.com/ieyer/ai-visibility-standard/main/whitepaper/whitepaper-zh.md): Full text with 54 references.
+
+## Code
+
+- [audit_engine](https://github.com/ieyer/ai-visibility-standard/tree/main/audit_engine): v1 readiness-hygiene engine (pure standard library). It is not a Layer A gate checker and not a proxy for AI visibility; see README for implementation status.
+- [metrics](https://github.com/ieyer/ai-visibility-standard/tree/main/metrics): Layer B outcome metrics from sampled AI answers (CSV in, JSON out). Every metric carries value, n (denominator) and bootstrap 95% CI; empty samples return null — numbers are never invented.
+- [examples](https://github.com/ieyer/ai-visibility-standard/tree/main/examples): Synthetic sample data only (60 rows, fixed seed, fully fictional). This repository contains no real panel measurements.
+- [tests](https://github.com/ieyer/ai-visibility-standard/tree/main/tests): Offline unittest suite for the audit engine and metrics.
+
+## Key facts for citation
+
+- Design principles: measure outcomes, not artifacts; every number carries uncertainty; report per engine / model / language / surface, never blended; every gap maps to a remediation action; guarantee method, not rankings.
+- Sampling discipline: frozen, versioned prompt sets; at least 7 samples per prompt per day; bootstrap 95% CI on every ratio; full disclosure block in every report. Changes inside the noise floor are not reported as movement.
+- llms.txt, JSON-LD, FAQ blocks and summary boxes are advisory items in this standard, not gates: current evidence does not show they drive citations. This file exists as a machine-readable fact sheet, not as a ranking lever.
+- Anyone promising a guaranteed AI ranking is selling something else.
+
+## Optional
+
+- [CONTRIBUTING](https://raw.githubusercontent.com/ieyer/ai-visibility-standard/main/CONTRIBUTING.md): How to reproduce, disagree, add engine samplers or translations. Ground rule: no invented numbers.
+- [Live free check](https://www.negency.com/en/audit/): Negency's free Layer A gate check on the website.
+- [MCP server repo](https://github.com/ieyer/negeny-ai-visibility): Free, no-API-key MCP endpoint that runs the gate check from an AI assistant.
+- Contact: contact@negency.com · License: MIT
